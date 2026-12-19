@@ -12,6 +12,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "eureka.client.enabled=false",
         "spring.flyway.enabled=true",
+        "spring.flyway.locations=classpath:db",
         "management.health.redis.enabled=false"
 })
 @Testcontainers
