@@ -23,6 +23,16 @@ dependencyResolutionManagement {
                 }
             }
         }
+        maven {
+            name = 'GitHubPackagesContracts'
+            url = uri('https://maven.pkg.github.com/aionn-ecommerce-platform/aionn-platform-contracts')
+            if (gprUser && gprKey) {
+                credentials {
+                    username = gprUser
+                    password = gprKey
+                }
+            }
+        }
     }
 }
 
