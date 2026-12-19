@@ -1,0 +1,154 @@
+package com.aionn.ordering.infrastructure.scheduling;
+
+import com.aionn.ordering.application.port.out.OrderPersistencePort;
+import com.aionn.ordering.infrastructure.config.OrderingProperties;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.OptimisticLockingFailureException;
+
+import java.time.Instant;
+import java.time.Clock;
+import java.time.ZoneOffset;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class OrderAutoCancelSchedulerTest {
+
+        @Mock
+        private OrderPersistencePort orderPersistencePort;
+
+        @Mock
+        private OrderAutoCancelWorker worker;
+
+        private static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
+        private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
+
+        private OrderingProperties createPropertiesWithAutoCancel(int timeoutMinutes, int batchSize) {
+                OrderingProperties.AutoCancel autoCancel = new OrderingProperties.AutoCancel(
+                                true, timeoutMinutes, 60000L, batchSize);
+                return new OrderingProperties(autoCancel);
+        }
+
+        @Test
+        void cancelsExpiredOrdersSuccessfully() {
+                OrderingProperties properties = createPropertiesWithAutoCancel(30, 10);
+                OrderAutoCancelScheduler scheduler = new OrderAutoCancelScheduler(
+                                orderPersistencePort, worker, properties, CLOCK);
+
+                when(orderPersistencePort.findPendingOrderIdsOlderThan(any(Instant.class), eq(10)))
+                                .thenReturn(List.of("order-1", "order-2", "order-3"));
+
+                scheduler.run();
+
+                verify(worker).cancelOneExpired("order-1");
+                verify(worker).cancelOneExpired("order-2");
+                verify(worker).cancelOneExpired("order-3");
+        }
+
+        @Test
+        void calculatesCutoffBasedOnTimeoutMinutes() {
+                OrderingProperties properties = createPropertiesWithAutoCancel(60, 50);
+                OrderAutoCancelScheduler scheduler = new OrderAutoCancelScheduler(
+                                orderPersistencePort, worker, properties, CLOCK);
+
+                when(orderPersistencePort.findPendingOrderIdsOlderThan(any(Instant.class), anyInt()))
+                                .thenReturn(List.of());
+
+                scheduler.run();
+
+                ArgumentCaptor<Instant> cutoffCaptor = ArgumentCaptor.forClass(Instant.class);
+                verify(orderPersistencePort).findPendingOrderIdsOlderThan(cutoffCaptor.capture(), eq(50));
+
+                Instant actualCutoff = cutoffCaptor.getValue();
+                assertThat(actualCutoff).isEqualTo(NOW.minusSeconds(3600));
+        }
+
+        @Test
+        void handlesOptimisticLockingFailureGracefully() {
+                OrderingProperties properties = createPropertiesWithAutoCancel(30, 10);
+                OrderAutoCancelScheduler scheduler = new OrderAutoCancelScheduler(
+                                orderPersistencePort, worker, properties, CLOCK);
+
+                when(orderPersistencePort.findPendingOrderIdsOlderThan(any(Instant.class), anyInt()))
+                                .thenReturn(List.of("order-1", "order-2"));
+                doThrow(new OptimisticLockingFailureException("Concurrent modification"))
+                                .when(worker).cancelOneExpired("order-1");
+
+                scheduler.run();
+
+                verify(worker).cancelOneExpired("order-1");
+                verify(worker).cancelOneExpired("order-2"); // Continues despite failure
+        }
+
+        @Test
+        void handlesWorkerRuntimeExceptionGracefully() {
+                OrderingProperties properties = createPropertiesWithAutoCancel(30, 10);
+                OrderAutoCancelScheduler scheduler = new OrderAutoCancelScheduler(
+                                orderPersistencePort, worker, properties, CLOCK);
+
+                when(orderPersistencePort.findPendingOrderIdsOlderThan(any(Instant.class), anyInt()))
+                                .thenReturn(List.of("order-1", "order-2", "order-3"));
+                doNothing().when(worker).cancelOneExpired("order-1");
+                doThrow(new RuntimeException("Unexpected error"))
+                                .when(worker).cancelOneExpired("order-2");
+                doNothing().when(worker).cancelOneExpired("order-3");
+
+                scheduler.run();
+
+                verify(worker).cancelOneExpired("order-1");
+                verify(worker).cancelOneExpired("order-2");
+                verify(worker).cancelOneExpired("order-3"); // Continues despite failure
+        }
+
+        @Test
+        void doesNothingWhenNoPendingOrdersFound() {
+                OrderingProperties properties = createPropertiesWithAutoCancel(30, 10);
+                OrderAutoCancelScheduler scheduler = new OrderAutoCancelScheduler(
+                                orderPersistencePort, worker, properties, CLOCK);
+
+                when(orderPersistencePort.findPendingOrderIdsOlderThan(any(Instant.class), anyInt()))
+                                .thenReturn(List.of());
+
+                scheduler.run();
+
+                verify(worker, never()).cancelOneExpired(anyString());
+        }
+
+        @Test
+        void handlesRepositoryExceptionGracefully() {
+                OrderingProperties properties = createPropertiesWithAutoCancel(30, 10);
+                OrderAutoCancelScheduler scheduler = new OrderAutoCancelScheduler(
+                                orderPersistencePort, worker, properties, CLOCK);
+
+                when(orderPersistencePort.findPendingOrderIdsOlderThan(any(Instant.class), anyInt()))
+                                .thenThrow(new RuntimeException("Database error"));
+
+                // Should not throw exception
+                scheduler.run();
+
+                verify(worker, never()).cancelOneExpired(anyString());
+        }
+
+        @Test
+        void usesBatchSizeFromProperties() {
+                OrderingProperties properties = createPropertiesWithAutoCancel(30, 25);
+                OrderAutoCancelScheduler scheduler = new OrderAutoCancelScheduler(
+                                orderPersistencePort, worker, properties, CLOCK);
+
+                when(orderPersistencePort.findPendingOrderIdsOlderThan(any(Instant.class), eq(25)))
+                                .thenReturn(List.of());
+
+                scheduler.run();
+
+                verify(orderPersistencePort).findPendingOrderIdsOlderThan(any(Instant.class), eq(25));
+        }
+}
