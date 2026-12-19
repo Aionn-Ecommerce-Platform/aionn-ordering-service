@@ -1,3 +1,9 @@
+internal:
+  ucp:
+    token: ${INTERNAL_UCP_TOKEN:dev-internal-token}
+    event-url: ${UCP_EVENT_URL:}
+    connect-timeout-ms: ${INTERNAL_UCP_CONNECT_TIMEOUT_MS:3000}
+    read-timeout-ms: ${INTERNAL_UCP_READ_TIMEOUT_MS:5000}
 server:
   port: ${SERVER_PORT:8084}
   shutdown: graceful
