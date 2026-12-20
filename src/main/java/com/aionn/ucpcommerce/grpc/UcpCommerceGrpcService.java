@@ -51,8 +51,12 @@ import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.propagation.TextMapSetter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.env.Environment;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -78,6 +82,11 @@ public class UcpCommerceGrpcService extends UcpCommerceServiceGrpc.UcpCommerceSe
 
     private static final Metadata.Key<String> HTTP_STATUS =
             Metadata.Key.of("http-status", Metadata.ASCII_STRING_MARSHALLER);
+    private static final TextMapSetter<HttpHeaders> HTTP_HEADER_SETTER = (carrier, key, value) -> {
+        if (carrier != null && key != null && value != null) {
+            carrier.set(key, value);
+        }
+    };
 
     private final UcpCommerceGrpcProperties grpcProperties;
     private final UcpInternalProperties internalProperties;
@@ -305,6 +314,8 @@ public class UcpCommerceGrpcService extends UcpCommerceServiceGrpc.UcpCommerceSe
                 .method(method)
                 .uri(targetUri(path))
                 .headers(headers -> {
+                    W3CTraceContextPropagator.getInstance()
+                            .inject(Context.current(), headers, HTTP_HEADER_SETTER);
                     headers.set("X-Internal-Token", internalProperties.getToken());
                     headers.set("Accept", MediaType.APPLICATION_JSON_VALUE);
                     if (authorization != null && !authorization.isBlank()) {

@@ -21,6 +21,9 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.MetadataUtils;
+import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.env.MockEnvironment;
@@ -39,7 +42,12 @@ class UcpCommerceGrpcServerTest {
             Metadata.Key.of("x-internal-token", Metadata.ASCII_STRING_MARSHALLER);
     private static final Metadata.Key<String> HTTP_STATUS =
             Metadata.Key.of("http-status", Metadata.ASCII_STRING_MARSHALLER);
+    private static final Metadata.Key<String> TRACEPARENT =
+            Metadata.Key.of("traceparent", Metadata.ASCII_STRING_MARSHALLER);
 
+    private final OpenTelemetry openTelemetry = OpenTelemetrySdk.builder()
+            .setTracerProvider(SdkTracerProvider.builder().build())
+            .build();
     private HttpServer httpServer;
     private Server grpcServer;
     private ManagedChannel channel;
@@ -143,6 +151,27 @@ class UcpCommerceGrpcServerTest {
         assertThat(rawQuery.get()).doesNotContain("%25");
     }
 
+    @Test
+    void propagatesIncomingTraceparentToInternalHttpBoundary() throws Exception {
+        AtomicReference<String> traceparent = new AtomicReference<>();
+        start(http -> {
+            traceparent.set(http.getRequestHeaders().getFirst("traceparent"));
+            respond(http, 200, "[]");
+        });
+        String incoming = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+        Metadata headers = new Metadata();
+        headers.put(INTERNAL_TOKEN, "server-token");
+        headers.put(TRACEPARENT, incoming);
+
+        UcpCommerceServiceGrpc.newBlockingStub(channel)
+                .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers))
+                .searchCatalog(CatalogSearchRequest.newBuilder().setQuery("shirt").build());
+
+        assertThat(traceparent.get())
+                .startsWith("00-0123456789abcdef0123456789abcdef-")
+                .isNotEqualTo(incoming);
+    }
+
     private void start(ThrowingHttpHandler handler) throws IOException {
         httpServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         httpServer.createContext("/", exchange -> {
@@ -161,8 +190,9 @@ class UcpCommerceGrpcServerTest {
         UcpCommerceGrpcService service = new UcpCommerceGrpcService(
                 grpcProperties, internalProperties, new MockEnvironment());
         grpcServer = NettyServerBuilder.forPort(0)
-                .addService(ServerInterceptors.intercept(
-                        service, new UcpCommerceGrpcInterceptor(internalProperties)))
+                .addService(ServerInterceptors.intercept(service,
+                        new UcpCommerceGrpcInterceptor(internalProperties),
+                        new UcpCommerceGrpcTracingInterceptor(openTelemetry)))
                 .build()
                 .start();
         channel = ManagedChannelBuilder.forTarget("127.0.0.1:" + grpcServer.getPort()).usePlaintext().build();

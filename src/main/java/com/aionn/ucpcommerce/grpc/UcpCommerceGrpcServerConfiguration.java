@@ -4,6 +4,8 @@ import com.aionn.ucpcommerce.config.UcpInternalProperties;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.opentelemetry.api.OpenTelemetry;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -23,12 +25,15 @@ public class UcpCommerceGrpcServerConfiguration {
             UcpCommerceGrpcProperties grpcProperties,
             UcpInternalProperties internalProperties,
             UcpCommerceGrpcInterceptor interceptor,
+            ObjectProvider<OpenTelemetry> openTelemetry,
             Environment environment) throws IOException {
         UcpCommerceGrpcService service = new UcpCommerceGrpcService(grpcProperties, internalProperties, environment);
+        UcpCommerceGrpcTracingInterceptor tracingInterceptor =
+                new UcpCommerceGrpcTracingInterceptor(openTelemetry.getIfAvailable(OpenTelemetry::noop));
         Server server = NettyServerBuilder
                 .forAddress(new InetSocketAddress(grpcProperties.getBindAddress(), grpcProperties.getPort()))
                 .maxInboundMessageSize(grpcProperties.getMaxInboundMessageSizeBytes())
-                .addService(ServerInterceptors.intercept(service, interceptor))
+                .addService(ServerInterceptors.intercept(service, interceptor, tracingInterceptor))
                 .build()
                 .start();
         return server;
