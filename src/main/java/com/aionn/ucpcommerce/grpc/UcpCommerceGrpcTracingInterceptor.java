@@ -17,7 +17,9 @@ import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import io.opentelemetry.context.propagation.TextMapGetter;
 
+import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Extracts W3C trace context from incoming UCP commerce gRPC metadata and keeps
@@ -37,7 +39,7 @@ public final class UcpCommerceGrpcTracingInterceptor implements ServerIntercepto
             if (carrier == null || key == null || key.isBlank()) {
                 return null;
             }
-            return carrier.get(Metadata.Key.of(key.toLowerCase(java.util.Locale.ROOT),
+            return carrier.get(Metadata.Key.of(key.toLowerCase(Locale.ROOT),
                     Metadata.ASCII_STRING_MARSHALLER));
         }
     };
@@ -61,23 +63,15 @@ public final class UcpCommerceGrpcTracingInterceptor implements ServerIntercepto
                 .setParent(parent)
                 .startSpan();
         Context context = parent.with(span);
+        AtomicBoolean ended = new AtomicBoolean(false);
 
         ServerCall<ReqT, RespT> tracedCall = new ForwardingServerCall.SimpleForwardingServerCall<>(call) {
             @Override
             public void close(Status status, Metadata trailers) {
-                if (status.isOk()) {
-                    span.setStatus(StatusCode.OK);
-                } else {
-                    span.setStatus(StatusCode.ERROR, status.getDescription() == null
-                            ? status.getCode().name() : status.getDescription());
-                    if (status.getCause() != null) {
-                        span.recordException(status.getCause());
-                    }
-                }
                 try {
                     super.close(status, trailers);
                 } finally {
-                    span.end();
+                    finishSpan(span, ended, status, null);
                 }
             }
         };
@@ -86,9 +80,7 @@ public final class UcpCommerceGrpcTracingInterceptor implements ServerIntercepto
         try (Scope ignored = context.makeCurrent()) {
             delegate = next.startCall(tracedCall, headers);
         } catch (RuntimeException ex) {
-            span.recordException(ex);
-            span.setStatus(StatusCode.ERROR);
-            span.end();
+            finishSpan(span, ended, Status.INTERNAL, ex);
             throw ex;
         }
 
@@ -109,9 +101,12 @@ public final class UcpCommerceGrpcTracingInterceptor implements ServerIntercepto
 
             @Override
             public void onCancel() {
-                span.setStatus(StatusCode.ERROR, "cancelled");
-                try (Scope ignored = context.makeCurrent()) {
-                    super.onCancel();
+                try {
+                    try (Scope ignored = context.makeCurrent()) {
+                        super.onCancel();
+                    }
+                } finally {
+                    finishSpan(span, ended, Status.CANCELLED, null);
                 }
             }
 
@@ -129,5 +124,24 @@ public final class UcpCommerceGrpcTracingInterceptor implements ServerIntercepto
                 }
             }
         };
+    }
+
+    private static void finishSpan(Span span, AtomicBoolean ended, Status status, Throwable cause) {
+        if (!ended.compareAndSet(false, true)) {
+            return;
+        }
+        if (cause != null) {
+            span.recordException(cause);
+            span.setStatus(StatusCode.ERROR, cause.getClass().getSimpleName());
+        } else if (status != null && status.isOk()) {
+            span.setStatus(StatusCode.OK);
+        } else if (status != null) {
+            span.setStatus(StatusCode.ERROR, status.getDescription() == null
+                    ? status.getCode().name() : status.getDescription());
+            if (status.getCause() != null) {
+                span.recordException(status.getCause());
+            }
+        }
+        span.end();
     }
 }
