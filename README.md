@@ -29,10 +29,10 @@ Service map:
 - `aionn-ordering-service` (`SERVER_PORT`, default `8084`): REST API for cart/order/return/admin plus UCP internal API and optional gRPC.
 - PostgreSQL database `aionn_ordering` (Flyway `V4.0`–`V4.2`): carts, cart items, orders, order items, order returns, order return items, ordering compensation tasks, order placement operations.
 - Kafka topic `aionn.ordering.ordering-events.v1`: ordering integration events published through the transactional outbox.
-- UCP integration (`com.aionn.ucpcommerce`): token-protected internal HTTP API (`INTERNAL_UCP_TOKEN`) for catalog search/detail/lookup, pricing, carts, vouchers, checkout quotes, headless orders, saved payment methods, payment initiation/sync/cancel, orders, address resolution, agent authentication, and role checks; optional gRPC server (`UCP_GRPC_ENABLED`, default `false`, port `9092`) using `ucp-commerce-contracts`; outbound order-event forwarding to `UCP_EVENT_URL`.
+- UCP integration (`com.aionn.ucpcommerce`): token-protected internal HTTP API (`X-Internal-Token` header matching `INTERNAL_UCP_TOKEN`; a bearer token alone receives `401` from `UcpInternalTokenFilter`) for catalog search/detail/lookup, pricing, carts, vouchers, checkout quotes, headless orders, saved payment methods, payment initiation/sync/cancel, orders, address resolution, agent authentication, and role checks; `/internal/ucp/auth/me` additionally requires an authenticated user. Optional gRPC server (`UCP_GRPC_ENABLED`, default `false`, port `9092`) uses `ucp-commerce-contracts`; outbound order-event forwarding to `UCP_EVENT_URL`.
 - Inbound contract ports exposed through internal RPC: `CartOperationsPort`, `CheckoutQuotePort`, `OrderPlacementPort`, `OrderQueryPort`, `OrderSnapshotQueryPort`, `ReturnLookupPort`.
 - Outbound contract calls: catalog (`CatalogQueryPort`, `PricingQueryPort`, `MerchantQueryPort`, `MerchantOwnershipVerifierPort`), inventory (`InventoryStockReservationPort`, `InventoryRestockPort`, `WarehouseSelectorPort`), payment (`PaymentInitiatePort`, `SavedPaymentMethodQueryPort`), promotion (`VoucherApplyPort`, `UserVoucherWalletQueryPort`, `FlashSaleQueryPort`), shipping (`ShippingFulfillmentPort`, `ShipmentItemQueryPort`), identity (`AddressLookupPort`, `AgentCredentialPort`, `UserRoleQueryPort`). Pricing, reservation, payment, and shipping adapters are wrapped with Resilience4j retry/circuit breaker.
-- Consumed integration events: inventory (`StockCommitted`, `StockReservationFailed` audit listener), payment (`PaymentCaptured`, `PaymentFailed`), shipping (`ShipmentDispatched`, `ShipmentDelivered`, `ShipmentDeliveryFailed`, `ShipmentReturned`, `ShipmentCancelled`), catalog (`ProductEmergencyTakedown` lifecycle listener).
+- Consumed integration events: inventory (`StockCommitted`, `StockReservationFailed` audit listener), payment (`PaymentCaptured`, `PaymentFailed`), shipping (`ShipmentDispatched`, `ShipmentDelivered`, `ShipmentDeliveryFailed`, `ShipmentReturned`, `ShipmentCancelled`), catalog (`ProductEmergencyTakedown` audit/logging listener — it logs the takedown event and does not drive order lifecycle changes).
 
 ## What it does
 
@@ -45,7 +45,7 @@ Service map:
 
 ## API surface
 
-All REST responses use the shared `ApiResponse<T>` envelope. Protected endpoints require a valid `Authorization: Bearer <access token>`; admin endpoints enforce role authorities.
+All `/api/v1/**` REST responses use the shared `ApiResponse<T>` envelope. The `/internal/ucp/**` endpoints return their own payload types directly (for example `/internal/ucp/catalog/search` returns a JSON list, not an `ApiResponse`). Protected endpoints require a valid `Authorization: Bearer <access token>`; admin endpoints enforce role authorities.
 
 | Route group | Purpose |
 | --- | --- |
@@ -54,14 +54,14 @@ All REST responses use the shared `ApiResponse<T>` envelope. Protected endpoints
 | `/api/v1/ordering/returns` | Request/cancel/approve/reject/confirm item received, own/merchant return lists, counts, summary, detail, selected items. |
 | `/api/v1/admin/ordering/returns` | Admin return queue, analytics, detail, force approve/reject, retry refund, force-confirm received (`SYSTEM_ADMIN` or `CS_ADMIN`). |
 | `/api/v1/admin/ordering/compensation/dead-letters` | List and requeue compensation dead-letter tasks (`SYSTEM_ADMIN`). |
-| `/internal/ucp/**`, `/internal/ucp/auth/me` | Token-protected internal commerce/auth API for the UCP adapter. |
+| `/internal/ucp/**`, `/internal/ucp/auth/me` | Internal commerce/auth API for the UCP adapter; all requests require `X-Internal-Token` matching `INTERNAL_UCP_TOKEN`, and `/internal/ucp/auth/me` also requires an authenticated user. |
 | `/internal/rpc/ordering/**` | Internal contract RPC for other services; blocked from outside by the gateway. |
 
 ## Data and messaging
 
 Flyway migrations: `V4.0__init_ordering_schema.sql` (`carts`, `cart_items`, `orders`, `order_items`, `order_returns`, `order_return_items`, `ordering_compensation_tasks`, `order_placement_operations`), `V4.1__compensation_refund_amount.sql` (refund amount on compensation tasks), and `V4.2__cart_voucher_slots.sql` (voucher slots on carts).
 
-Integration events published to Kafka through the outbox: `OrderPlacedIntegrationEvent`, `OrderApprovedIntegrationEvent`, `OrderShippedIntegrationEvent`, `OrderCompletedIntegrationEvent`, `OrderCancelledIntegrationEvent` (user/admin/payment-timeout/merchant-reject reasons), and `CartItemAddedIntegrationEvent`. Consumed events coordinate inventory auditing, payment capture/failure, shipment status changes, and emergency product takedown.
+Integration events published to Kafka through the outbox: `OrderPlacedIntegrationEvent`, `OrderApprovedIntegrationEvent`, `OrderShippedIntegrationEvent`, `OrderCompletedIntegrationEvent`, `OrderCancelledIntegrationEvent` (user/admin/payment-timeout/merchant-reject reasons), and `CartItemAddedIntegrationEvent`. Consumed events coordinate inventory auditing, payment capture/failure, and shipment status changes; `ProductEmergencyTakedownIntegrationEvent` is only logged by `CatalogLifecycleListener` (audit/visibility, no order lifecycle mutation).
 
 ## Background jobs
 
@@ -97,23 +97,31 @@ Secrets are supplied through environment variables (local `envs/ordering.env`; K
 
 ## Development
 
-Requires Java 21. Tests use JUnit 5, Spring slices, and Testcontainers for the full Spring context smoke test.
+Requires Java 21 and a working Docker-compatible container runtime (`ServiceContextSmokeTest` starts PostgreSQL and Redis with Testcontainers). Tests use JUnit 5, Spring slices, and Testcontainers for the full Spring context smoke test. The build resolves `com.aionn.platform:shared-*` artifacts from GitHub Packages or `mavenLocal`; set `GITHUB_ACTOR` and `GITHUB_TOKEN` (or Gradle properties `gpr.user`/`gpr.key`) before building a clean checkout, or install the shared artifacts to `mavenLocal`.
 
 ```bash
+chmod +x ./gradlew
 ./gradlew test
 ./gradlew bootRun
 ./gradlew bootJar
 ```
 
-Build and run the container image (the Dockerfile copies the already-built boot jar):
+Build and run the container image (the Dockerfile copies the already-built boot jar). The example joins the workspace Compose network `aionn_default` (project name `aionn`) so `postgres-ordering`, `redis`, `kafka`, and other service names resolve; start the Compose dependencies first and set the placeholder values locally:
 
 ```bash
+chmod +x ./gradlew
+export POSTGRES_PASSWORD='change-me'
+export REDIS_PASSWORD='redis'
 ./gradlew bootJar
 docker build -t aionn-ordering-service .
-docker run --rm -p 8084:8084 \
+docker run --rm -p 8084:8084 --network aionn_default \
   -e POSTGRES_HOST=postgres-ordering \
   -e POSTGRES_USER=aionn_ordering_app \
-  -e POSTGRES_PASSWORD=<secret> \
+  -e POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+  -e REDIS_HOST=redis \
+  -e REDIS_PASSWORD="$REDIS_PASSWORD" \
+  -e EUREKA_URL=http://aionn-discovery:8761/eureka/ \
+  -e SPRING_KAFKA_BOOTSTRAP_SERVERS=kafka:9092 \
   aionn-ordering-service
 ```
 
