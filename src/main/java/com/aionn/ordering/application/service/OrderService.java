@@ -686,7 +686,7 @@ public class OrderService {
             });
         } catch (RuntimeException failure) {
             releaseGroupReservations(allReservations, flashSaleOrderIds);
-            if (hasAnyVoucher(platformVoucherCode, shopVoucherCodes, shippingVoucherCode)) {
+            if (hasAnyVoucher(platformVoucherCode, shopVoucherCode, shopVoucherCodes, shippingVoucherCode)) {
                 releaseVouchersBestEffort(userId, groupId);
             }
             throw failure;
@@ -2099,9 +2099,9 @@ public class OrderService {
         return false;
     }
 
-    private static boolean hasAnyVoucher(String platformVoucherCode,
+    private static boolean hasAnyVoucher(String platformVoucherCode, String shopVoucherCode,
             Map<String, String> shopVoucherCodes, String shippingVoucherCode) {
-        if (hasAnyVoucher(platformVoucherCode) || hasAnyVoucher(shippingVoucherCode)) {
+        if (hasAnyVoucher(platformVoucherCode, shopVoucherCode, shippingVoucherCode)) {
             return true;
         }
         return shopVoucherCodes != null && shopVoucherCodes.values().stream().anyMatch(c -> c != null && !c.isBlank());
