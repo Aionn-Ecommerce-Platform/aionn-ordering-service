@@ -28,16 +28,17 @@ public class AccountDeletionListener {
         int operations = jdbcTemplate.update("DELETE FROM order_placement_operations WHERE user_id = ?", userId);
         int orders = jdbcTemplate.update(
                 "UPDATE orders SET user_id = 'deleted:' || LEFT(MD5(?), 16), address_id = NULL, "
-                        + "address_full_name = NULL, address_phone = NULL, address_line = NULL, note = NULL "
-                        + "WHERE user_id = ?", userId, userId);
+                        + "address_full_name = NULL, address_phone = NULL, address_line = NULL, "
+                        + "address_ward_code = NULL, address_district_code = NULL, address_province_code = NULL, "
+                        + "address_country_code = NULL, note = NULL WHERE user_id = ?", userId, userId);
         int returns = jdbcTemplate.update(
                 "UPDATE order_returns SET user_id = 'deleted:' || LEFT(MD5(?), 16) WHERE user_id = ?",
                 userId, userId);
         int tasks = jdbcTemplate.update(
                 "UPDATE ordering_compensation_tasks SET user_id = 'deleted:' || LEFT(MD5(?), 16) WHERE user_id = ?",
                 userId, userId);
-        log.info("Account {} deleted: removed {} carts, {} placement operations; anonymised {} orders, "
+        log.info("Account deleted: removed {} carts, {} placement operations; anonymised {} orders, "
                         + "{} returns, {} compensation tasks",
-                userId, carts, operations, orders, returns, tasks);
+                carts, operations, orders, returns, tasks);
     }
 }

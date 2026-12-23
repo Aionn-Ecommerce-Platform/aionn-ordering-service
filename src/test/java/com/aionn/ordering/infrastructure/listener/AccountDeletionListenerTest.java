@@ -42,7 +42,9 @@ class AccountDeletionListenerTest {
         assertThat(statements.get(1)).isEqualTo("DELETE FROM order_placement_operations WHERE user_id = ?");
         assertThat(statements.get(2)).contains("UPDATE orders SET user_id = 'deleted:'")
                 .contains("address_full_name = NULL").contains("address_phone = NULL")
-                .contains("address_line = NULL").contains("note = NULL");
+                .contains("address_line = NULL").contains("address_ward_code = NULL")
+                .contains("address_district_code = NULL").contains("address_province_code = NULL")
+                .contains("address_country_code = NULL").contains("note = NULL");
         assertThat(statements.get(3)).contains("UPDATE order_returns SET user_id = 'deleted:'");
         assertThat(statements.get(4)).contains("UPDATE ordering_compensation_tasks SET user_id = 'deleted:'");
         assertThat(args.getAllValues().get(0)).containsExactly("user-1");
