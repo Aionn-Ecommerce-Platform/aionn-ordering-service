@@ -696,7 +696,8 @@ class OrderServiceTest {
 
         verify(stockReservationGateway).release("res-1", "order-placement-failed");
         verify(orderPersistencePort, never()).save(any());
-        verify(voucherGateway, never()).release(anyString(), anyString(), anyString());
+        // PLAT10 was applied before SHOP20 failed; its reservation must be released.
+        verify(voucherGateway).release(eq(USER_ID), anyString(), eq("order-placement-failed"));
     }
 
     @Test
@@ -932,16 +933,18 @@ class OrderServiceTest {
         when(shippingGateway.quote(anyString(), eq(MERCHANT_ID), eq(address()), eq("VND"), anyList(), any()))
                 .thenReturn(new ShippingGateway.ShippingQuote(BigDecimal.TEN, "VND"));
         when(stockReservationGateway.reserveAll(anyString(), any(), eq(86400))).thenReturn(List.of(reservation));
-        when(voucherGateway.apply(eq(USER_ID), eq(MERCHANT_ID), eq("SAVE10"), anyString(),
-                eq(BigDecimal.valueOf(100)), eq("VND"), eq(List.of("category-1"))))
+        ArgumentCaptor<String> voucherOrderIdCaptor = ArgumentCaptor.forClass(String.class);
+        when(voucherGateway.apply(eq(USER_ID), eq(MERCHANT_ID), eq("SAVE10"), voucherOrderIdCaptor.capture(),
+                eq(BigDecimal.valueOf(100)), eq("VND"), anyList()))
                 .thenReturn(new VoucherGateway.Discount(BigDecimal.TEN, "VND", true, null));
         when(orderPersistencePort.save(any(Order.class))).thenThrow(new RuntimeException("database unavailable"));
 
         assertThrows(RuntimeException.class, () -> orderService.placeOrderHeadless(command));
 
-        // The voucher writes joined the rolled-back order transaction, so it must
-        // not be released a second time by the external compensation path.
-        verify(voucherGateway, never()).release(anyString(), anyString(), anyString());
+        String voucherOrderId = voucherOrderIdCaptor.getValue();
+        // Voucher consumption happens in promotion-service (its own transaction), so the
+        // rolled-back order transaction does not restore it: it must be released explicitly.
+        verify(voucherGateway).release(eq(USER_ID), eq(voucherOrderId), eq("order-placement-failed"));
         verify(stockReservationGateway).release("res-1", "order-placement-failed");
     }
 
@@ -974,6 +977,39 @@ class OrderServiceTest {
     }
 
     @Test
+    void placementEnqueuesVoucherReleaseCompensationWhenImmediateReleaseFails() {
+        var command = new PlaceOrderHeadlessCommand(
+                USER_ID,
+                List.of(new PlaceOrderHeadlessCommand.Line("sku-1", 1)),
+                "SAVE10", "COD", "VND", address());
+        var skuPricing = new CatalogPricingGateway.SkuPricing(
+                "sku-1", MERCHANT_ID, "wh-1", BigDecimal.valueOf(100), "VND", true,
+                List.of("category-1"), null,
+                new CatalogPricingGateway.SkuPricing.Parcel(500, null, null, null));
+        var reservation = new StockReservationGateway.Reservation(
+                "res-1", "sku-1", "wh-1", 1, BigDecimal.valueOf(100), "VND");
+        when(catalogPricingGateway.resolve(List.of("sku-1"))).thenReturn(Map.of("sku-1", skuPricing));
+        when(shippingGateway.quote(anyString(), eq(MERCHANT_ID), eq(address()), eq("VND"), anyList(), any()))
+                .thenReturn(new ShippingGateway.ShippingQuote(BigDecimal.TEN, "VND"));
+        when(stockReservationGateway.reserveAll(anyString(), any(), eq(86400))).thenReturn(List.of(reservation));
+        when(voucherGateway.apply(eq(USER_ID), eq(MERCHANT_ID), eq("SAVE10"), anyString(),
+                eq(BigDecimal.valueOf(100)), eq("VND"), eq(List.of("category-1"))))
+                .thenReturn(new VoucherGateway.Discount(BigDecimal.TEN, "VND", true, null));
+        when(orderPersistencePort.save(any(Order.class))).thenThrow(new RuntimeException("database unavailable"));
+        doThrow(new RuntimeException("promotion unavailable"))
+                .when(voucherGateway).release(anyString(), anyString(), anyString());
+
+        assertThrows(RuntimeException.class, () -> orderService.placeOrderHeadless(command));
+
+        ArgumentCaptor<CompensationTaskPort.Task> taskCaptor = ArgumentCaptor.forClass(CompensationTaskPort.Task.class);
+        verify(compensationTaskPort).enqueue(taskCaptor.capture());
+        CompensationTaskPort.Task task = taskCaptor.getValue();
+        assertEquals(CompensationTaskPort.Type.VOUCHER_RELEASE, task.type());
+        assertEquals(USER_ID, task.userId());
+        assertEquals("order-placement-failed", task.reason());
+    }
+
+    @Test
     void placementRejectsVoucherWithDifferentCurrencyAndReleasesStock() {
         var command = new PlaceOrderHeadlessCommand(
                 USER_ID,
@@ -997,7 +1033,7 @@ class OrderServiceTest {
                 .isInstanceOf(OrderingException.class)
                 .hasMessageContaining("currency");
 
-        verify(voucherGateway, never()).release(anyString(), anyString(), anyString());
+        verify(voucherGateway).release(eq(USER_ID), anyString(), eq("order-placement-failed"));
         verify(stockReservationGateway).release("res-1", "order-placement-failed");
         verify(orderPersistencePort, never()).save(any());
     }

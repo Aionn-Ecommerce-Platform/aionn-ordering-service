@@ -381,7 +381,8 @@ public class OrderService {
         Money subtotal = lineSubtotal;
         Order placed;
         try {
-            // Voucher consumption and order persistence commit atomically; a failed save rolls it back.
+            // Voucher consumption happens in promotion-service (separate transaction), so a
+            // failed local commit must be compensated explicitly in the catch block below.
             placed = transactionTemplate.execute(status -> {
                 Money discountedSubtotal = subtotal;
                 Money discountedShipping = shippingFee;
@@ -453,7 +454,8 @@ public class OrderService {
                 return saved;
             });
         } catch (RuntimeException failure) {
-            compensateFailedPlacement(orderId, reservations);
+            compensateFailedPlacement(userId, orderId, reservations,
+                    hasAnyVoucher(platformVoucherCode, effectiveShopVoucherCode, shippingVoucherCode));
             throw failure;
         }
         // Order committed: a failure to record completion must not release its stock/voucher.
@@ -684,6 +686,9 @@ public class OrderService {
             });
         } catch (RuntimeException failure) {
             releaseGroupReservations(allReservations, flashSaleOrderIds);
+            if (hasAnyVoucher(platformVoucherCode, shopVoucherCode, shopVoucherCodes, shippingVoucherCode)) {
+                releaseVouchersBestEffort(userId, groupId);
+            }
             throw failure;
         }
 
@@ -2057,11 +2062,49 @@ public class OrderService {
         }
     }
 
-    private void compensateFailedPlacement(String orderId,
-            List<StockReservationGateway.Reservation> reservations) {
+    private void compensateFailedPlacement(String userId, String orderId,
+            List<StockReservationGateway.Reservation> reservations, boolean vouchersRequested) {
         releaseFlashSaleBestEffort(orderId);
-        // Voucher apply ran inside the rolled-back transaction, so its slot is already restored.
+        // Voucher reservations live in promotion-service, outside this local transaction,
+        // so they survive the rollback and must be released explicitly.
+        if (vouchersRequested) {
+            releaseVouchersBestEffort(userId, orderId);
+        }
         releaseReservations(reservations, "order-placement-failed");
+    }
+
+    /**
+     * Releases every voucher reservation recorded against {@code voucherOrderId}. Falls back to a
+     * durable VOUCHER_RELEASE compensation task when promotion-service is unreachable, so the
+     * voucher slot is never leaked permanently.
+     */
+    private void releaseVouchersBestEffort(String userId, String voucherOrderId) {
+        try {
+            voucherGateway.release(userId, voucherOrderId, "order-placement-failed");
+        } catch (RuntimeException ex) {
+            log.error("Failed to release vouchers for order {}; scheduling compensation", voucherOrderId, ex);
+            enqueueCompensation(new CompensationTaskPort.Task(
+                    "voucher-release:" + voucherOrderId,
+                    CompensationTaskPort.Type.VOUCHER_RELEASE,
+                    null, userId, voucherOrderId, "order-placement-failed", 0));
+        }
+    }
+
+    private static boolean hasAnyVoucher(String... codes) {
+        for (String code : codes) {
+            if (code != null && !code.isBlank()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasAnyVoucher(String platformVoucherCode, String shopVoucherCode,
+            Map<String, String> shopVoucherCodes, String shippingVoucherCode) {
+        if (hasAnyVoucher(platformVoucherCode, shopVoucherCode, shippingVoucherCode)) {
+            return true;
+        }
+        return shopVoucherCodes != null && shopVoucherCodes.values().stream().anyMatch(c -> c != null && !c.isBlank());
     }
 
     private void releaseFlashSaleBestEffort(String orderId) {
