@@ -148,4 +148,95 @@ class OrderingCheckoutQuoteAdapterTest {
         verify(voucherGateway).preview(eq(USER), eq(MERCHANT), eq("PLAT10"), eq("order-1"), any(),
                 eq(CURRENCY), anyList());
     }
+
+    @Test
+    void keepsTheValidVouchersWhenOneCodeIsUnknown() {
+        CatalogPricingGateway.SkuPricing sku = new CatalogPricingGateway.SkuPricing(
+                "sku-1", MERCHANT, "wh-1", BigDecimal.valueOf(100), CURRENCY, true,
+                List.of(), null, new CatalogPricingGateway.SkuPricing.Parcel(500, null, null, null));
+        when(pricingGateway.resolve(List.of("sku-1"))).thenReturn(Map.of("sku-1", sku));
+        when(voucherGateway.describe("PLAT10")).thenReturn(new VoucherGateway.VoucherInfo(true, null, false));
+        when(voucherGateway.describe("BOGUS")).thenReturn(new VoucherGateway.VoucherInfo(false, null, false));
+        when(voucherGateway.preview(eq(USER), eq(MERCHANT), eq("PLAT10"), isNull(), any(), eq(CURRENCY), anyList()))
+                .thenReturn(new VoucherGateway.Discount(BigDecimal.TEN, CURRENCY, true, null));
+
+        // No destination yet: merchandise and its voucher are still priced; shipping is zero.
+        CheckoutQuotePort.Quote quote = adapter.quote(new CheckoutQuotePort.QuoteRequest(
+                USER,
+                List.of(new CheckoutQuotePort.Line("sku-1", 1)),
+                CURRENCY,
+                null,
+                null,
+                List.of("PLAT10", "BOGUS"),
+                null));
+
+        assertThat(quote.shippingMinor()).isZero();
+        assertThat(quote.discountMinor()).isEqualTo(10L);
+        assertThat(quote.totalMinor()).isEqualTo(90L);
+        assertThat(quote.appliedDiscounts())
+                .containsExactly(new CheckoutQuotePort.AppliedDiscount("PLAT10", 10L, false));
+        verify(voucherGateway, org.mockito.Mockito.never()).preview(any(), any(), eq("BOGUS"), any(), any(), any(),
+                anyList());
+    }
+
+    @Test
+    void keepsOnlyTheFirstValidVoucherForASlotWhenTwoCompete() {
+        CatalogPricingGateway.SkuPricing sku = new CatalogPricingGateway.SkuPricing(
+                "sku-1", MERCHANT, "wh-1", BigDecimal.valueOf(100), CURRENCY, true,
+                List.of(), null, new CatalogPricingGateway.SkuPricing.Parcel(500, null, null, null));
+        when(pricingGateway.resolve(List.of("sku-1"))).thenReturn(Map.of("sku-1", sku));
+        when(voucherGateway.describe("FIRST")).thenReturn(new VoucherGateway.VoucherInfo(true, null, false));
+        when(voucherGateway.describe("SECOND")).thenReturn(new VoucherGateway.VoucherInfo(true, null, false));
+        when(voucherGateway.preview(eq(USER), eq(MERCHANT), eq("FIRST"), isNull(), any(), eq(CURRENCY), anyList()))
+                .thenReturn(new VoucherGateway.Discount(BigDecimal.TEN, CURRENCY, true, null));
+
+        CheckoutQuotePort.Quote quote = adapter.quote(new CheckoutQuotePort.QuoteRequest(
+                USER,
+                List.of(new CheckoutQuotePort.Line("sku-1", 1)),
+                CURRENCY,
+                null,
+                null,
+                List.of("FIRST", "SECOND"),
+                null));
+
+        assertThat(quote.appliedDiscounts())
+                .containsExactly(new CheckoutQuotePort.AppliedDiscount("FIRST", 10L, false));
+        verify(voucherGateway, org.mockito.Mockito.never()).preview(any(), any(), eq("SECOND"), any(), any(), any(),
+                anyList());
+    }
+
+    @Test
+    void previewLooksUpEachDistinctCodeOnceAndAtMostTheLookupBound() {
+        CatalogPricingGateway.SkuPricing sku = new CatalogPricingGateway.SkuPricing(
+                "sku-1", MERCHANT, "wh-1", BigDecimal.valueOf(100), CURRENCY, true,
+                List.of(), null, new CatalogPricingGateway.SkuPricing.Parcel(500, null, null, null));
+        when(pricingGateway.resolve(List.of("sku-1"))).thenReturn(Map.of("sku-1", sku));
+        List<String> codes = new java.util.ArrayList<>();
+        codes.add(" PLAT10 ");
+        codes.add("PLAT10");
+        for (int i = 0; i < 30; i++) {
+            codes.add("UNKNOWN-" + i);
+        }
+        when(voucherGateway.describe("PLAT10")).thenReturn(new VoucherGateway.VoucherInfo(true, null, false));
+        when(voucherGateway.describe(org.mockito.ArgumentMatchers.startsWith("UNKNOWN-")))
+                .thenReturn(new VoucherGateway.VoucherInfo(false, null, false));
+        when(voucherGateway.preview(eq(USER), eq(MERCHANT), eq("PLAT10"), isNull(), any(), eq(CURRENCY), anyList()))
+                .thenReturn(new VoucherGateway.Discount(BigDecimal.TEN, CURRENCY, true, null));
+
+        CheckoutQuotePort.Quote quote = adapter.quote(new CheckoutQuotePort.QuoteRequest(
+                USER,
+                List.of(new CheckoutQuotePort.Line("sku-1", 1)),
+                CURRENCY,
+                null,
+                null,
+                codes,
+                null));
+
+        assertThat(quote.discountMinor()).isEqualTo(10L);
+        // PLAT10 once (its duplicate is skipped) plus nine unknown codes: the bound is 10 lookups.
+        verify(voucherGateway, org.mockito.Mockito.times(1)).describe("PLAT10");
+        verify(voucherGateway, org.mockito.Mockito.times(OrderingCheckoutQuoteAdapter.MAX_PREVIEW_VOUCHER_LOOKUPS - 1))
+                .describe(org.mockito.ArgumentMatchers.startsWith("UNKNOWN-"));
+        verify(voucherGateway, org.mockito.Mockito.never()).describe("UNKNOWN-9");
+    }
 }

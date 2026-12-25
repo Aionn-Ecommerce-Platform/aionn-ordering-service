@@ -11,7 +11,9 @@ import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 import java.util.stream.Stream;
 
@@ -107,8 +109,7 @@ public class OrderingCheckoutQuoteAdapter implements CheckoutQuotePort {
                         : List.of(request.voucherCode()));
         if (!voucherCodes.isEmpty()) {
             try {
-                VoucherSlotPolicy.Slots slots = VoucherSlotPolicy.classify(
-                        voucherCodes, voucherGateway::describe);
+                VoucherSlotPolicy.Slots slots = previewSlots(voucherCodes);
                 BigDecimal goodsDiscount = previewGoodsVoucher(request.userId(), merchantId,
                         slots.platformVoucherCode(), request.orderId(), subtotal, currency, categoryIds, applied);
                 BigDecimal shopBase = subtotal.subtract(goodsDiscount).max(BigDecimal.ZERO);
@@ -139,6 +140,54 @@ public class OrderingCheckoutQuoteAdapter implements CheckoutQuotePort {
         long totalMinor = subtotalMinor + shippingMinor - discountMinor;
         return new Quote(currency, subtotalMinor, shippingMinor, discountMinor, totalMinor,
                 linePrices, applied);
+    }
+
+    // A preview looks up at most this many distinct codes; three slots apply at most three.
+    static final int MAX_PREVIEW_VOUCHER_LOOKUPS = 10;
+
+    /**
+     * Slots for a price preview. Unlike order placement, which rejects the whole selection, a
+     * preview prices what it can: unknown codes and codes competing for a slot already taken are
+     * left out (and so reported as not applied) instead of voiding the valid ones. Each distinct
+     * code is described once, the scan stops once all three slots are filled, and it never does
+     * more than {@value #MAX_PREVIEW_VOUCHER_LOOKUPS} lookups, so the work stays bounded however
+     * long the caller's list is.
+     */
+    private VoucherSlotPolicy.Slots previewSlots(List<String> voucherCodes) {
+        String platform = null;
+        String shop = null;
+        String shipping = null;
+        Set<String> seen = new HashSet<>();
+        int lookups = 0;
+        for (String rawCode : voucherCodes) {
+            if (platform != null && shop != null && shipping != null) {
+                break;
+            }
+            if (rawCode == null || rawCode.isBlank()) {
+                continue;
+            }
+            String code = rawCode.trim();
+            if (!seen.add(code)) {
+                continue;
+            }
+            if (++lookups > MAX_PREVIEW_VOUCHER_LOOKUPS) {
+                break;
+            }
+            VoucherGateway.VoucherInfo info = voucherGateway.describe(code);
+            if (info == null || !info.found()) {
+                continue;
+            }
+            if (info.freeShipping()) {
+                if (info.merchantId() == null && shipping == null) {
+                    shipping = code;
+                }
+            } else if (info.merchantId() != null) {
+                shop = shop == null ? code : shop;
+            } else {
+                platform = platform == null ? code : platform;
+            }
+        }
+        return new VoucherSlotPolicy.Slots(platform, shop, shipping);
     }
 
     private BigDecimal previewGoodsVoucher(String userId, String merchantId, String code, String orderId,
