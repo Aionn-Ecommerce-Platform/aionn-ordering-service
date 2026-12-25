@@ -107,8 +107,7 @@ public class OrderingCheckoutQuoteAdapter implements CheckoutQuotePort {
                         : List.of(request.voucherCode()));
         if (!voucherCodes.isEmpty()) {
             try {
-                VoucherSlotPolicy.Slots slots = VoucherSlotPolicy.classify(
-                        voucherCodes, voucherGateway::describe);
+                VoucherSlotPolicy.Slots slots = previewSlots(voucherCodes);
                 BigDecimal goodsDiscount = previewGoodsVoucher(request.userId(), merchantId,
                         slots.platformVoucherCode(), request.orderId(), subtotal, currency, categoryIds, applied);
                 BigDecimal shopBase = subtotal.subtract(goodsDiscount).max(BigDecimal.ZERO);
@@ -139,6 +138,37 @@ public class OrderingCheckoutQuoteAdapter implements CheckoutQuotePort {
         long totalMinor = subtotalMinor + shippingMinor - discountMinor;
         return new Quote(currency, subtotalMinor, shippingMinor, discountMinor, totalMinor,
                 linePrices, applied);
+    }
+
+    /**
+     * Slots for a price preview. Unlike order placement, which rejects the whole selection, a
+     * preview prices what it can: unknown codes and codes competing for a slot already taken are
+     * left out (and so reported as not applied) instead of voiding the valid ones.
+     */
+    private VoucherSlotPolicy.Slots previewSlots(List<String> voucherCodes) {
+        String platform = null;
+        String shop = null;
+        String shipping = null;
+        for (String rawCode : voucherCodes) {
+            if (rawCode == null || rawCode.isBlank()) {
+                continue;
+            }
+            String code = rawCode.trim();
+            VoucherGateway.VoucherInfo info = voucherGateway.describe(code);
+            if (info == null || !info.found()) {
+                continue;
+            }
+            if (info.freeShipping()) {
+                if (info.merchantId() == null && shipping == null) {
+                    shipping = code;
+                }
+            } else if (info.merchantId() != null) {
+                shop = shop == null ? code : shop;
+            } else {
+                platform = platform == null ? code : platform;
+            }
+        }
+        return new VoucherSlotPolicy.Slots(platform, shop, shipping);
     }
 
     private BigDecimal previewGoodsVoucher(String userId, String merchantId, String code, String orderId,

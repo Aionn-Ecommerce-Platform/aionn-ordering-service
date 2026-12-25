@@ -148,4 +148,60 @@ class OrderingCheckoutQuoteAdapterTest {
         verify(voucherGateway).preview(eq(USER), eq(MERCHANT), eq("PLAT10"), eq("order-1"), any(),
                 eq(CURRENCY), anyList());
     }
+
+    @Test
+    void keepsTheValidVouchersWhenOneCodeIsUnknown() {
+        CatalogPricingGateway.SkuPricing sku = new CatalogPricingGateway.SkuPricing(
+                "sku-1", MERCHANT, "wh-1", BigDecimal.valueOf(100), CURRENCY, true,
+                List.of(), null, new CatalogPricingGateway.SkuPricing.Parcel(500, null, null, null));
+        when(pricingGateway.resolve(List.of("sku-1"))).thenReturn(Map.of("sku-1", sku));
+        when(voucherGateway.describe("PLAT10")).thenReturn(new VoucherGateway.VoucherInfo(true, null, false));
+        when(voucherGateway.describe("BOGUS")).thenReturn(new VoucherGateway.VoucherInfo(false, null, false));
+        when(voucherGateway.preview(eq(USER), eq(MERCHANT), eq("PLAT10"), isNull(), any(), eq(CURRENCY), anyList()))
+                .thenReturn(new VoucherGateway.Discount(BigDecimal.TEN, CURRENCY, true, null));
+
+        // No destination yet: merchandise and its voucher are still priced; shipping is zero.
+        CheckoutQuotePort.Quote quote = adapter.quote(new CheckoutQuotePort.QuoteRequest(
+                USER,
+                List.of(new CheckoutQuotePort.Line("sku-1", 1)),
+                CURRENCY,
+                null,
+                null,
+                List.of("PLAT10", "BOGUS"),
+                null));
+
+        assertThat(quote.shippingMinor()).isZero();
+        assertThat(quote.discountMinor()).isEqualTo(10L);
+        assertThat(quote.totalMinor()).isEqualTo(90L);
+        assertThat(quote.appliedDiscounts())
+                .containsExactly(new CheckoutQuotePort.AppliedDiscount("PLAT10", 10L, false));
+        verify(voucherGateway, org.mockito.Mockito.never()).preview(any(), any(), eq("BOGUS"), any(), any(), any(),
+                anyList());
+    }
+
+    @Test
+    void keepsOnlyTheFirstValidVoucherForASlotWhenTwoCompete() {
+        CatalogPricingGateway.SkuPricing sku = new CatalogPricingGateway.SkuPricing(
+                "sku-1", MERCHANT, "wh-1", BigDecimal.valueOf(100), CURRENCY, true,
+                List.of(), null, new CatalogPricingGateway.SkuPricing.Parcel(500, null, null, null));
+        when(pricingGateway.resolve(List.of("sku-1"))).thenReturn(Map.of("sku-1", sku));
+        when(voucherGateway.describe("FIRST")).thenReturn(new VoucherGateway.VoucherInfo(true, null, false));
+        when(voucherGateway.describe("SECOND")).thenReturn(new VoucherGateway.VoucherInfo(true, null, false));
+        when(voucherGateway.preview(eq(USER), eq(MERCHANT), eq("FIRST"), isNull(), any(), eq(CURRENCY), anyList()))
+                .thenReturn(new VoucherGateway.Discount(BigDecimal.TEN, CURRENCY, true, null));
+
+        CheckoutQuotePort.Quote quote = adapter.quote(new CheckoutQuotePort.QuoteRequest(
+                USER,
+                List.of(new CheckoutQuotePort.Line("sku-1", 1)),
+                CURRENCY,
+                null,
+                null,
+                List.of("FIRST", "SECOND"),
+                null));
+
+        assertThat(quote.appliedDiscounts())
+                .containsExactly(new CheckoutQuotePort.AppliedDiscount("FIRST", 10L, false));
+        verify(voucherGateway, org.mockito.Mockito.never()).preview(any(), any(), eq("SECOND"), any(), any(), any(),
+                anyList());
+    }
 }

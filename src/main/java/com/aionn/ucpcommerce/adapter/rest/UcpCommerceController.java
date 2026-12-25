@@ -44,22 +44,27 @@ public class UcpCommerceController {
     private final PaymentInitiatePort paymentInitiatePort;
     private final SavedPaymentMethodQueryPort savedPaymentMethodQueryPort;
     private final UserVoucherWalletQueryPort userVoucherWalletQueryPort;
+    private final CatalogStockEnricher catalogStockEnricher;
 
     @PostMapping("/catalog/search")
     public List<CatalogQueryPort.ProductView> search(@RequestBody CatalogQueryPort.SearchCriteria criteria) {
-        return catalogQueryPort.search(criteria);
+        return catalogStockEnricher.enrich(catalogQueryPort.search(criteria));
     }
 
     @GetMapping("/catalog/{id}")
     public ResponseEntity<CatalogQueryPort.ProductView> findCatalogItem(@PathVariable String id) {
         return catalogQueryPort.findByProductOrSkuId(id)
+                .map(catalogStockEnricher::enrich)
                 .map(ResponseEntity::ok)
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
 
     @PostMapping("/catalog/lookup")
     public CatalogQueryPort.LookupResult lookup(@RequestBody List<String> ids) {
-        return catalogQueryPort.lookupByProductOrSkuIds(ids);
+        CatalogQueryPort.LookupResult result = catalogQueryPort.lookupByProductOrSkuIds(ids);
+        return result == null ? null
+                : new CatalogQueryPort.LookupResult(catalogStockEnricher.enrich(result.products()),
+                        result.notFound());
     }
 
     @PostMapping("/pricing/resolve")
