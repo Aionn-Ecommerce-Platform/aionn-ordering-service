@@ -204,4 +204,39 @@ class OrderingCheckoutQuoteAdapterTest {
         verify(voucherGateway, org.mockito.Mockito.never()).preview(any(), any(), eq("SECOND"), any(), any(), any(),
                 anyList());
     }
+
+    @Test
+    void previewLooksUpEachDistinctCodeOnceAndAtMostTheLookupBound() {
+        CatalogPricingGateway.SkuPricing sku = new CatalogPricingGateway.SkuPricing(
+                "sku-1", MERCHANT, "wh-1", BigDecimal.valueOf(100), CURRENCY, true,
+                List.of(), null, new CatalogPricingGateway.SkuPricing.Parcel(500, null, null, null));
+        when(pricingGateway.resolve(List.of("sku-1"))).thenReturn(Map.of("sku-1", sku));
+        List<String> codes = new java.util.ArrayList<>();
+        codes.add(" PLAT10 ");
+        codes.add("PLAT10");
+        for (int i = 0; i < 30; i++) {
+            codes.add("UNKNOWN-" + i);
+        }
+        when(voucherGateway.describe("PLAT10")).thenReturn(new VoucherGateway.VoucherInfo(true, null, false));
+        when(voucherGateway.describe(org.mockito.ArgumentMatchers.startsWith("UNKNOWN-")))
+                .thenReturn(new VoucherGateway.VoucherInfo(false, null, false));
+        when(voucherGateway.preview(eq(USER), eq(MERCHANT), eq("PLAT10"), isNull(), any(), eq(CURRENCY), anyList()))
+                .thenReturn(new VoucherGateway.Discount(BigDecimal.TEN, CURRENCY, true, null));
+
+        CheckoutQuotePort.Quote quote = adapter.quote(new CheckoutQuotePort.QuoteRequest(
+                USER,
+                List.of(new CheckoutQuotePort.Line("sku-1", 1)),
+                CURRENCY,
+                null,
+                null,
+                codes,
+                null));
+
+        assertThat(quote.discountMinor()).isEqualTo(10L);
+        // PLAT10 once (its duplicate is skipped) plus nine unknown codes: the bound is 10 lookups.
+        verify(voucherGateway, org.mockito.Mockito.times(1)).describe("PLAT10");
+        verify(voucherGateway, org.mockito.Mockito.times(OrderingCheckoutQuoteAdapter.MAX_PREVIEW_VOUCHER_LOOKUPS - 1))
+                .describe(org.mockito.ArgumentMatchers.startsWith("UNKNOWN-"));
+        verify(voucherGateway, org.mockito.Mockito.never()).describe("UNKNOWN-9");
+    }
 }

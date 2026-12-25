@@ -67,7 +67,7 @@ class CatalogStockEnricher {
             return p;
         }
         List<CatalogQueryPort.VariantView> variants = p.variants().stream()
-                .map(v -> v.available() && !inStock.contains(v.skuId())
+                .map(v -> v.available() && v.skuId() != null && !inStock.contains(v.skuId())
                         ? new CatalogQueryPort.VariantView(v.skuId(), v.displayName(), v.price(),
                                 v.originalPrice(), v.currency(), false, v.attributeValues(), v.parcel())
                         : v)

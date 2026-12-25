@@ -67,6 +67,19 @@ class CatalogStockEnricherTest {
     }
 
     @Test
+    void leavesAvailableVariantsWithoutSkuUntouched() {
+        when(stock.filterAvailable(any())).thenReturn(Set.of("sku-in"));
+        CatalogQueryPort.VariantView noSku = new CatalogQueryPort.VariantView(null, "No sku", BigDecimal.TEN, "VND",
+                true, Map.of());
+        CatalogQueryPort.ProductView view = product("p1", noSku, variant("sku-out", true));
+
+        CatalogQueryPort.ProductView enriched = enricher.enrich(view);
+
+        assertThat(enriched.variants().get(0).available()).isTrue();
+        assertThat(enriched.variants().get(1).available()).isFalse();
+    }
+
+    @Test
     void passesThroughEmptyInputsAndVariantsWithoutAvailability() {
         assertThat(enricher.enrich((List<CatalogQueryPort.ProductView>) null)).isNull();
         assertThat(enricher.enrich(List.of())).isEmpty();
