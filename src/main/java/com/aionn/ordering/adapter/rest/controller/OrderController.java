@@ -16,6 +16,8 @@ import com.aionn.ordering.application.dto.order.result.PlatformOrderAnalyticsRes
 import com.aionn.ordering.application.dto.order.result.TopProductResult;
 import com.aionn.ordering.application.port.in.order.*;
 import com.aionn.ordering.application.port.in.order.GetMerchantOrderStatsQueryPort;
+import com.aionn.ordering.domain.exception.OrderingErrorCode;
+import com.aionn.ordering.domain.exception.OrderingException;
 import com.aionn.platform.web.response.ApiResponse;
 import com.aionn.platform.web.response.PageMetadata;
 import com.aionn.platform.web.support.idempotency.IdempotentRequest;
@@ -28,6 +30,8 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -58,7 +62,10 @@ public class OrderController {
         private final ChangeShippingInfoInputPort changeShippingInfoInputPort;
     private final ChangeShippingAddressInputPort changeShippingAddressInputPort;
         private final ConfirmShippedInputPort confirmShippedInputPort;
+        private static final String ROLE_SYSTEM_ADMIN = "ROLE_SYSTEM_ADMIN";
+
         private final ConfirmDeliveredInputPort confirmDeliveredInputPort;
+        private final ConfirmReceivedInputPort confirmReceivedInputPort;
         private final GetOrderInputPort getOrderInputPort;
         private final ListOrdersInputPort listOrdersInputPort;
         private final AdminListOrdersInputPort adminListOrdersInputPort;
@@ -187,17 +194,39 @@ public class OrderController {
                 return ResponseEntity.ok(ApiResponse.success(response, "Order shipped"));
         }
 
+        /**
+         * Completes a SHIPPED order. A system admin performs a manual override (reason required);
+         * any other authenticated caller is treated as the buyer confirming receipt, which is
+         * only allowed for their own order (ownership and status enforced by the use case).
+         */
         @PostMapping("/{orderId}/complete")
-        @PreAuthorize("hasAuthority('ROLE_SYSTEM_ADMIN')")
-        @Operation(summary = "Complete order")
+        @PreAuthorize("isAuthenticated()")
+        @Operation(summary = "Complete order (buyer confirms receipt, or admin manual override)")
         public ResponseEntity<ApiResponse<OrderResponse>> complete(
-                        @CurrentAdminId String adminId,
+                        @CurrentUserId String userId,
                         @PathVariable String orderId,
-                        @Valid @RequestBody AdminOrderOverrideRequest request) {
+                        @Valid @RequestBody(required = false) CompleteOrderRequest request) {
+                String reason = request == null ? null : request.reason();
+                if (isSystemAdmin()) {
+                        if (reason == null || reason.isBlank()) {
+                                throw new OrderingException(OrderingErrorCode.INVALID_ARGUMENT,
+                                                "reason is required for an admin override");
+                        }
+                        OrderResponse response = dtoMapper.toResponse(
+                                        confirmDeliveredInputPort.execute(dtoMapper.toAdminConfirmDeliveredCommand(
+                                                        orderId, userId, new AdminOrderOverrideRequest(reason))));
+                        return ResponseEntity.ok(ApiResponse.success(response, "Order completed"));
+                }
                 OrderResponse response = dtoMapper.toResponse(
-                                confirmDeliveredInputPort.execute(
-                                                dtoMapper.toAdminConfirmDeliveredCommand(orderId, adminId, request)));
-                return ResponseEntity.ok(ApiResponse.success(response, "Order completed"));
+                                confirmReceivedInputPort.execute(
+                                                dtoMapper.toConfirmReceivedCommand(orderId, userId)));
+                return ResponseEntity.ok(ApiResponse.success(response, "Order received"));
+        }
+
+        private static boolean isSystemAdmin() {
+                Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+                return authentication != null && authentication.getAuthorities().stream()
+                                .anyMatch(authority -> ROLE_SYSTEM_ADMIN.equals(authority.getAuthority()));
         }
 
         @GetMapping("/merchant")

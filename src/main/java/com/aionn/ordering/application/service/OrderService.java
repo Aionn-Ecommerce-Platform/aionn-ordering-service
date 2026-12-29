@@ -13,6 +13,7 @@ import com.aionn.ordering.application.dto.order.command.ChangeShippingInfoComman
 import com.aionn.ordering.application.dto.order.command.ChangeShippingAddressCommand;
 import com.aionn.ordering.application.dto.order.command.ConfirmDeliveredCommand;
 import com.aionn.ordering.application.dto.order.command.ConfirmPreparationCommand;
+import com.aionn.ordering.application.dto.order.command.ConfirmReceivedCommand;
 import com.aionn.ordering.application.dto.order.command.ConfirmShippedCommand;
 import com.aionn.ordering.application.dto.order.command.PlaceOrderCommand;
 import com.aionn.ordering.application.dto.order.command.PlaceOrderHeadlessCommand;
@@ -1652,15 +1653,34 @@ public class OrderService {
     }
 
     public Order complete(ConfirmDeliveredCommand command) {
-        Order order = required(command.orderId());
-        order.complete(clock.instant());
-        Order saved = orderPersistencePort.save(order);
-        eventPublisher.publish(order.pullEvents());
-        integrationEventPublisher.publishOrderCompleted(saved.getOrderId());
+        Order saved = completeAndPublish(required(command.orderId()));
         if (command.adminId() != null) {
             log.info("Admin {} completed order {}: {}",
                     command.adminId(), saved.getOrderId(), command.reason());
         }
+        return saved;
+    }
+
+    /**
+     * Buyer confirms receipt of a shipped order. Only the owning buyer may do this and only while
+     * the order is SHIPPED; the transition and its side effects are identical to a carrier delivery.
+     */
+    public Order confirmReceivedByBuyer(ConfirmReceivedCommand command) {
+        Order order = ownedByUser(command.orderId(), command.userId());
+        if (order.getStatus() != OrderStatus.SHIPPED) {
+            throw new OrderingException(OrderingErrorCode.ORDER_INVALID_STATE,
+                    "Only SHIPPED orders can be confirmed as received");
+        }
+        Order saved = completeAndPublish(order);
+        log.info("Buyer {} confirmed receipt of order {}", command.userId(), saved.getOrderId());
+        return saved;
+    }
+
+    private Order completeAndPublish(Order order) {
+        order.complete(clock.instant());
+        Order saved = orderPersistencePort.save(order);
+        eventPublisher.publish(order.pullEvents());
+        integrationEventPublisher.publishOrderCompleted(saved.getOrderId());
         return saved;
     }
 

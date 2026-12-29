@@ -8,7 +8,13 @@ import com.aionn.contracts.port.catalog.MerchantOwnershipVerifierPort;
 import java.time.LocalDate;
 import org.mockito.Mockito;
 
+import com.aionn.ordering.adapter.rest.dto.request.AdminOrderOverrideRequest;
+import com.aionn.ordering.adapter.rest.dto.request.CompleteOrderRequest;
 import com.aionn.ordering.adapter.rest.dto.response.OrderResponse;
+import com.aionn.ordering.domain.exception.OrderingErrorCode;
+import com.aionn.ordering.domain.exception.OrderingException;
+import org.springframework.security.access.prepost.PreAuthorize;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import com.aionn.ordering.adapter.rest.exception.OrderingExceptionHandler;
 import com.aionn.ordering.adapter.rest.mapper.OrderingDtoMapper;
 import com.aionn.ordering.adapter.rest.support.session.CurrentUserIdArgumentResolver;
@@ -54,6 +60,7 @@ class OrderControllerWebTest {
     @Mock private ChangeShippingAddressInputPort changeShippingAddressInputPort;
     @Mock private ConfirmShippedInputPort confirmShippedInputPort;
     @Mock private ConfirmDeliveredInputPort confirmDeliveredInputPort;
+    @Mock private ConfirmReceivedInputPort confirmReceivedInputPort;
     @Mock private GetOrderInputPort getOrderInputPort;
     @Mock private ListOrdersInputPort listOrdersInputPort;
     @Mock private AdminListOrdersInputPort adminListOrdersInputPort;
@@ -73,7 +80,7 @@ class OrderControllerWebTest {
                 confirmPreparationInputPort, cancelOrderInputPort,
                 adminCancelOrderInputPort, rejectOrderInputPort,
                 changeShippingInfoInputPort, changeShippingAddressInputPort, confirmShippedInputPort, confirmDeliveredInputPort,
-                getOrderInputPort, listOrdersInputPort, adminListOrdersInputPort, getMerchantOrderStatsQueryPort,
+                confirmReceivedInputPort, getOrderInputPort, listOrdersInputPort, adminListOrdersInputPort, getMerchantOrderStatsQueryPort,
                 getMerchantOrderAnalyticsInputPort,
                 getPlatformOrderAnalyticsInputPort, getTopProductsInputPort, dtoMapper);
         mockMvc = MockMvcBuilders.standaloneSetup(controller)
@@ -201,8 +208,23 @@ class OrderControllerWebTest {
                 .andExpect(status().isOk());
     }
 
+    private static void authenticateAs(String principal, String... roles) {
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                principal, "n/a", java.util.Arrays.stream(roles).map(SimpleGrantedAuthority::new).toList()));
+    }
+
     @Test
-    void completeReturnsSuccess() throws Exception {
+    void completeEndpointIsOpenToAuthenticatedBuyersNotOnlyAdmins() throws Exception {
+        PreAuthorize preAuthorize = OrderController.class
+                .getMethod("complete", String.class, String.class, CompleteOrderRequest.class)
+                .getAnnotation(PreAuthorize.class);
+
+        assertEquals("isAuthenticated()", preAuthorize.value());
+    }
+
+    @Test
+    void adminCompleteUsesManualOverride() throws Exception {
+        authenticateAs("admin-1", "ROLE_SYSTEM_ADMIN");
         OrderResult result = sampleResult("COMPLETED");
         when(confirmDeliveredInputPort.execute(any(ConfirmDeliveredCommand.class))).thenReturn(result);
         when(dtoMapper.toResponse(result)).thenReturn(sampleResponse("COMPLETED"));
@@ -210,7 +232,103 @@ class OrderControllerWebTest {
         mockMvc.perform(post("/api/v1/ordering/orders/order-1/complete")
                 .contentType(APPLICATION_JSON)
                 .content("{\"reason\":\"delivered manually\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("COMPLETED"));
+
+        verify(dtoMapper).toAdminConfirmDeliveredCommand(eq("order-1"), eq("admin-1"),
+                eq(new AdminOrderOverrideRequest("delivered manually")));
+        verifyNoInteractions(confirmReceivedInputPort);
+    }
+
+    @Test
+    void adminCompleteStillRequiresReason() throws Exception {
+        authenticateAs("admin-1", "ROLE_SYSTEM_ADMIN");
+
+        mockMvc.perform(post("/api/v1/ordering/orders/order-1/complete")
+                .contentType(APPLICATION_JSON)
+                .content("{}"))
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(confirmDeliveredInputPort, confirmReceivedInputPort);
+    }
+
+    @Test
+    void buyerConfirmsReceiptWithoutReason() throws Exception {
+        authenticateAs("user-1", "ROLE_BUYER");
+        OrderResult result = sampleResult("COMPLETED");
+        when(confirmReceivedInputPort.execute(new ConfirmReceivedCommand("order-1", "user-1")))
+                .thenReturn(result);
+        when(dtoMapper.toConfirmReceivedCommand("order-1", "user-1"))
+                .thenReturn(new ConfirmReceivedCommand("order-1", "user-1"));
+        when(dtoMapper.toResponse(result)).thenReturn(sampleResponse("COMPLETED"));
+
+        // The web client posts {"reason": undefined} which serialises to {}.
+        mockMvc.perform(post("/api/v1/ordering/orders/order-1/complete")
+                .contentType(APPLICATION_JSON)
+                .content("{}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("COMPLETED"));
+
+        verifyNoInteractions(confirmDeliveredInputPort);
+    }
+
+    @Test
+    void buyerConfirmsReceiptWithoutBody() throws Exception {
+        authenticateAs("user-1", "ROLE_BUYER");
+        OrderResult result = sampleResult("COMPLETED");
+        when(dtoMapper.toConfirmReceivedCommand("order-1", "user-1"))
+                .thenReturn(new ConfirmReceivedCommand("order-1", "user-1"));
+        when(confirmReceivedInputPort.execute(any(ConfirmReceivedCommand.class))).thenReturn(result);
+        when(dtoMapper.toResponse(result)).thenReturn(sampleResponse("COMPLETED"));
+
+        mockMvc.perform(post("/api/v1/ordering/orders/order-1/complete"))
                 .andExpect(status().isOk());
+    }
+
+    @Test
+    void buyerCannotCompleteSomeoneElsesOrder() throws Exception {
+        authenticateAs("user-2", "ROLE_BUYER");
+        when(dtoMapper.toConfirmReceivedCommand("order-1", "user-2"))
+                .thenReturn(new ConfirmReceivedCommand("order-1", "user-2"));
+        when(confirmReceivedInputPort.execute(any(ConfirmReceivedCommand.class)))
+                .thenThrow(new OrderingException(OrderingErrorCode.ORDER_FORBIDDEN));
+
+        mockMvc.perform(post("/api/v1/ordering/orders/order-1/complete")
+                .contentType(APPLICATION_JSON)
+                .content("{}"))
+                .andExpect(status().isForbidden());
+
+        verifyNoInteractions(confirmDeliveredInputPort);
+    }
+
+    @Test
+    void buyerCannotCompleteUnknownOrder() throws Exception {
+        authenticateAs("user-1", "ROLE_BUYER");
+        when(dtoMapper.toConfirmReceivedCommand("order-1", "user-1"))
+                .thenReturn(new ConfirmReceivedCommand("order-1", "user-1"));
+        when(confirmReceivedInputPort.execute(any(ConfirmReceivedCommand.class)))
+                .thenThrow(new OrderingException(OrderingErrorCode.ORDER_NOT_FOUND));
+
+        mockMvc.perform(post("/api/v1/ordering/orders/order-1/complete")
+                .contentType(APPLICATION_JSON)
+                .content("{}"))
+                .andExpect(status().isNotFound());
+
+        verifyNoInteractions(confirmDeliveredInputPort);
+    }
+
+    @Test
+    void buyerCannotCompleteOrderThatIsNotShipped() throws Exception {
+        authenticateAs("user-1", "ROLE_BUYER");
+        when(dtoMapper.toConfirmReceivedCommand("order-1", "user-1"))
+                .thenReturn(new ConfirmReceivedCommand("order-1", "user-1"));
+        when(confirmReceivedInputPort.execute(any(ConfirmReceivedCommand.class)))
+                .thenThrow(new OrderingException(OrderingErrorCode.ORDER_INVALID_STATE));
+
+        mockMvc.perform(post("/api/v1/ordering/orders/order-1/complete")
+                .contentType(APPLICATION_JSON)
+                .content("{}"))
+                .andExpect(status().isConflict());
     }
 
     @Test

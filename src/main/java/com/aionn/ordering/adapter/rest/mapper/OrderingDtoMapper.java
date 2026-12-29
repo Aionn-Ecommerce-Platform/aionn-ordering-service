@@ -95,6 +95,10 @@ public interface OrderingDtoMapper {
         return new ConfirmDeliveredCommand(orderId);
     }
 
+    default ConfirmReceivedCommand toConfirmReceivedCommand(String orderId, String userId) {
+        return new ConfirmReceivedCommand(orderId, userId);
+    }
+
     // Order Return mappings
     @Mapping(target = "evidenceUrl", expression = "java(request.evidenceUrls() != null && !request.evidenceUrls().isEmpty() ? String.join(\"\\n\", request.evidenceUrls()) : request.evidenceUrl())")
     RequestReturnCommand toRequestReturnCommand(String orderId, String userId, RequestReturnRequest request);
