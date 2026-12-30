@@ -19,6 +19,7 @@ import org.mockito.Mockito;
 import com.aionn.ordering.application.dto.order.command.CancelOrderCommand;
 import com.aionn.ordering.application.dto.order.command.ConfirmDeliveredCommand;
 import com.aionn.ordering.application.dto.order.command.ConfirmPreparationCommand;
+import com.aionn.ordering.application.dto.order.command.ConfirmReceivedCommand;
 import com.aionn.ordering.application.dto.order.command.ConfirmShippedCommand;
 import com.aionn.ordering.application.dto.order.command.RejectOrderCommand;
 import com.aionn.ordering.application.port.out.CartPersistencePort;
@@ -414,6 +415,67 @@ class OrderServiceTest {
         assertEquals(OrderStatus.COMPLETED, result.getStatus());
         assertEquals(OrderStatus.COMPLETED, order.getStatus());
         verify(integrationEventPublisher).publishOrderCompleted(ORDER_ID);
+    }
+
+    @Test
+    void confirmReceivedByOwnerOnShippedOrderPublishesDomainAndIntegrationEvents() {
+        Instant now = Instant.parse("2026-07-18T12:00:00Z");
+        Order order = pendingOrder();
+        order.approve("p", now);
+        order.confirmPreparation(now);
+        order.markShipped("ship-1", now);
+        order.pullEvents();
+        when(orderPersistencePort.findById(ORDER_ID)).thenReturn(Optional.of(order));
+        when(orderPersistencePort.save(order)).thenReturn(order);
+
+        Order result = orderService.confirmReceivedByBuyer(
+                new ConfirmReceivedCommand(ORDER_ID, USER_ID));
+
+        assertEquals(OrderStatus.COMPLETED, result.getStatus());
+        assertEquals(OrderStatus.COMPLETED, order.getStatus());
+        verify(orderPersistencePort).save(order);
+        verify(eventPublisher).publish(ArgumentMatchers.anyList());
+        verify(integrationEventPublisher).publishOrderCompleted(ORDER_ID);
+    }
+
+    @Test
+    void confirmReceivedRejectsForeignBuyerWithoutSideEffects() {
+        Instant now = Instant.parse("2026-07-18T12:00:00Z");
+        Order order = pendingOrder();
+        order.approve("p", now);
+        order.confirmPreparation(now);
+        order.markShipped("ship-1", now);
+        when(orderPersistencePort.findById(ORDER_ID)).thenReturn(Optional.of(order));
+
+        assertOrderingError(OrderingErrorCode.ORDER_FORBIDDEN,
+                () -> orderService.confirmReceivedByBuyer(
+                        new ConfirmReceivedCommand(ORDER_ID, "other-user")));
+
+        assertEquals(OrderStatus.SHIPPED, order.getStatus());
+        verify(orderPersistencePort, never()).save(ArgumentMatchers.any(Order.class));
+        verify(integrationEventPublisher, never()).publishOrderCompleted(anyString());
+    }
+
+    @Test
+    void confirmReceivedRejectsOrderThatIsNotShipped() {
+        Order order = pendingOrder();
+        when(orderPersistencePort.findById(ORDER_ID)).thenReturn(Optional.of(order));
+
+        assertOrderingError(OrderingErrorCode.ORDER_INVALID_STATE,
+                () -> orderService.confirmReceivedByBuyer(
+                        new ConfirmReceivedCommand(ORDER_ID, USER_ID)));
+
+        verify(orderPersistencePort, never()).save(ArgumentMatchers.any(Order.class));
+        verify(integrationEventPublisher, never()).publishOrderCompleted(anyString());
+    }
+
+    @Test
+    void confirmReceivedOnUnknownOrderThrowsNotFound() {
+        when(orderPersistencePort.findById(ORDER_ID)).thenReturn(Optional.empty());
+
+        assertOrderingError(OrderingErrorCode.ORDER_NOT_FOUND,
+                () -> orderService.confirmReceivedByBuyer(
+                        new ConfirmReceivedCommand(ORDER_ID, USER_ID)));
     }
 
     @Test
